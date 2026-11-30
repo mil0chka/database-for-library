@@ -19,11 +19,17 @@ SET @gone_copy = (SELECT copy_id FROM copy WHERE status = 'withdrawn' ORDER BY c
 -- читатель с открытым билетом и закрытый билет
 SET @reader = (SELECT reader_id FROM reader WHERE closed_on IS NULL ORDER BY reader_id LIMIT 1);
 SET @closed = (SELECT reader_id FROM reader WHERE closed_on IS NOT NULL ORDER BY reader_id LIMIT 1);
--- выдача книги, на которую стоит очередь
+-- выдача книги с очередью, у которой нет свободных экземпляров: иначе
+-- T8 и T9 дали бы не те результаты, которых ждут
 SET @q_loan = (SELECT l.loan_id FROM loan l JOIN copy c ON c.copy_id = l.copy_id
                JOIN edition e ON e.edition_id = c.edition_id
                WHERE l.return_date IS NULL AND l.lost_on IS NULL
                  AND e.book_id IN (SELECT book_id FROM reservation WHERE status = 'active')
+                 AND NOT EXISTS (SELECT 1 FROM copy c2
+                     JOIN edition e2 ON e2.edition_id = c2.edition_id
+                     WHERE e2.book_id = e.book_id AND c2.status = 'available'
+                       AND c2.copy_id NOT IN (SELECT copy_id FROM loan
+                           WHERE return_date IS NULL AND lost_on IS NULL))
                ORDER BY l.loan_id LIMIT 1);
 SET @q_copy  = (SELECT copy_id FROM loan WHERE loan_id = @q_loan);
 SET @q_book  = (SELECT e.book_id FROM copy c JOIN edition e ON e.edition_id = c.edition_id WHERE c.copy_id = @q_copy);
@@ -43,6 +49,10 @@ SET @new_loan = LAST_INSERT_ID();
 --    (если триггер отключить, ту же выдачу остановит индекс uq_loan_open_copy с ошибкой 1062)
 INSERT INTO loan (copy_id, reader_id, issue_date, due_date)
 VALUES (@free_copy, @reader, CURDATE(), CURDATE() + INTERVAL 14 DAY);
+
+-- T2a выдача несуществующего экземпляра -> ошибка 1644 «Экземпляр не найден»
+INSERT INTO loan (copy_id, reader_id, issue_date, due_date)
+VALUES (-1, @reader, CURDATE(), CURDATE() + INTERVAL 14 DAY);
 
 -- T3 выдача списанного экземпляра -> ошибка 1644 «Экземпляр списан или находится в ремонте»
 INSERT INTO loan (copy_id, reader_id, issue_date, due_date)
@@ -74,10 +84,17 @@ UPDATE loan SET return_date = issue_date - INTERVAL 1 DAY WHERE loan_id = @new_l
 -- T6 подмена читателя в выдаче -> ошибка 1644 «Нельзя менять экземпляр, читателя и дату выдачи»
 UPDATE loan SET reader_id = @closed WHERE loan_id = @new_loan;
 
+-- T6a снятие отметки о возврате -> ошибка 1644 «Закрытую выдачу нельзя открыть»
+UPDATE loan SET return_date = NULL WHERE loan_id = @new_loan;
+
 -- T7 бронь книги, у которой есть свободный экземпляр -> ошибка 1644 «Есть свободный экземпляр…»
 INSERT INTO reservation (reader_id, book_id, created_on)
 SELECT @reader, e.book_id, CURDATE() FROM copy c JOIN edition e ON e.edition_id = c.edition_id
 WHERE c.copy_id = @free_copy;
+
+-- T7a бронь по закрытому билету -> ошибка 1644 «Читательский билет закрыт»
+INSERT INTO reservation (reader_id, book_id, created_on)
+VALUES (@closed, @q_book, CURDATE());
 
 -- T8 вторая активная бронь того же читателя на ту же книгу -> ошибка 1062 (uq_res_active)
 INSERT INTO reservation (reader_id, book_id, created_on) VALUES (@q_first, @q_book, CURDATE());
@@ -139,10 +156,14 @@ SELECT b.book_id, b.title, ba.author_id, bg.genre_id, bg.is_primary
 FROM book b JOIN book_author ba ON ba.book_id = b.book_id JOIN book_genre bg ON bg.book_id = b.book_id
 WHERE b.book_id = @b;
 
--- T17 (успех) закрытие билета: проверочный читатель обезличивается
+-- T17 закрытие билета проверочного читателя
 INSERT INTO reader (card_number, last_name, first_name, email, category_id, registered_on)
 VALUES ('Ч-999999', 'Проверкин', 'Тест', 'test@example.ru', 1, CURDATE());
 SET @tr = LAST_INSERT_ID();
+-- T17a закрытие без даты -> ошибка 1644 «Неверная дата закрытия билета», данные читателя не изменены
+CALL close_reader(@tr, NULL);
+SELECT last_name, closed_on FROM reader WHERE reader_id = @tr;
+-- T17b (успех) закрытие с датой: проверочный читатель обезличивается
 CALL close_reader(@tr, CURDATE());
 SELECT reader_id, card_number, last_name, email, closed_on FROM reader WHERE reader_id = @tr;
 

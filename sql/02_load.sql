@@ -5,6 +5,8 @@
 -- (в MySQL Workbench: Advanced -> Others: OPT_LOCAL_INFILE=1).
 -- Пути к CSV указаны относительно каталога запуска клиента; при необходимости
 -- замените их на полные, например 'C:/library/data/catalog.csv'.
+-- Формат файлов: UTF-8, разделитель «;», концы строк LF ('\n'). Если файлы
+-- сохранены с концами строк Windows, укажите LINES TERMINATED BY '\r\n'.
 -- =====================================================================
 USE library;
 SET NAMES utf8mb4;
@@ -65,38 +67,49 @@ CREATE TABLE stg_reviews (
 
 -- ---------- 2. Загрузка CSV ----------
 LOAD DATA LOCAL INFILE 'data/authors.csv' INTO TABLE stg_authors CHARACTER SET utf8mb4
-  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"' IGNORE 1 LINES
+  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"'
+  LINES TERMINATED BY '\n' IGNORE 1 LINES
   (author_no, last_name, first_name, patronymic, birth_year, country);
 LOAD DATA LOCAL INFILE 'data/book_authors.csv' INTO TABLE stg_book_authors CHARACTER SET utf8mb4
-  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"' IGNORE 1 LINES
+  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"'
+  LINES TERMINATED BY '\n' IGNORE 1 LINES
   (record_no, author_no, position);
 LOAD DATA LOCAL INFILE 'data/book_genres.csv' INTO TABLE stg_book_genres CHARACTER SET utf8mb4
-  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"' IGNORE 1 LINES
+  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"'
+  LINES TERMINATED BY '\n' IGNORE 1 LINES
   (record_no, genre, is_main);
 LOAD DATA LOCAL INFILE 'data/catalog.csv' INTO TABLE stg_catalog CHARACTER SET utf8mb4
-  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"' IGNORE 1 LINES
+  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"'
+  LINES TERMINATED BY '\n' IGNORE 1 LINES
   (record_no, title, first_pub_year, publisher, city, pub_year, isbn, pages,
    inventory_no, acquired, price, status, withdrawn, withdraw_reason);
 LOAD DATA LOCAL INFILE 'data/readers.csv' INTO TABLE stg_readers CHARACTER SET utf8mb4
-  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"' IGNORE 1 LINES
+  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"'
+  LINES TERMINATED BY '\n' IGNORE 1 LINES
   (card_number, last_name, first_name, patronymic, birth_date, email, phone, category, registered_on, closed_on);
 LOAD DATA LOCAL INFILE 'data/interests.csv' INTO TABLE stg_interests CHARACTER SET utf8mb4
-  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"' IGNORE 1 LINES
+  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"'
+  LINES TERMINATED BY '\n' IGNORE 1 LINES
   (card_number, genre, noted_on);
 LOAD DATA LOCAL INFILE 'data/loans.csv' INTO TABLE stg_loans CHARACTER SET utf8mb4
-  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"' IGNORE 1 LINES
+  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"'
+  LINES TERMINATED BY '\n' IGNORE 1 LINES
   (inventory_no, card_number, issue_date, due_date, return_date, lost_on, renewals);
 LOAD DATA LOCAL INFILE 'data/reservations.csv' INTO TABLE stg_reservations CHARACTER SET utf8mb4
-  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"' IGNORE 1 LINES
+  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"'
+  LINES TERMINATED BY '\n' IGNORE 1 LINES
   (card_number, record_no, created_on, status, closed_on);
 LOAD DATA LOCAL INFILE 'data/reviews.csv' INTO TABLE stg_reviews CHARACTER SET utf8mb4
-  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"' IGNORE 1 LINES
+  FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"'
+  LINES TERMINATED BY '\n' IGNORE 1 LINES
   (card_number, record_no, score, reviewed_on);
 
 -- ---------- 3. Очистка прямо в промежуточных таблицах ----------
 -- 3.1 Каталог: пробелы в названиях, приставка «Издательство», сокращения городов
-UPDATE stg_catalog SET title = TRIM(REPLACE(title, '  ', ' '));
+UPDATE stg_catalog SET title = TRIM(REGEXP_REPLACE(title, ' {2,}', ' '));
 UPDATE stg_catalog SET publisher = TRIM(REPLACE(publisher, 'Издательство ', ''));
+-- пробелы по краям города, иначе 'Москва ' и 'Москва' дали бы два издательства
+UPDATE stg_catalog SET city = TRIM(city);
 UPDATE stg_catalog SET city = 'Москва'          WHERE TRIM(city) = 'М.';
 UPDATE stg_catalog SET city = 'Санкт-Петербург' WHERE TRIM(city) = 'СПб.';
 UPDATE stg_catalog SET city = 'Ленинград'       WHERE TRIM(city) = 'Л.';
@@ -151,8 +164,9 @@ UPDATE stg_loans SET lost_on     = DATE_FORMAT(STR_TO_DATE(lost_on,     '%d.%m.%
 -- ---------- 4. Каталог в рабочие таблицы ----------
 -- номера записей старой системы сохраняются как author_id и book_id: на них ссылаются связи, брони и оценки
 INSERT INTO author (author_id, last_name, first_name, patronymic, birth_year, country)
-SELECT author_no, TRIM(last_name), NULLIF(first_name, ''), NULLIF(patronymic, ''),
-       NULLIF(birth_year, ''), NULLIF(country, '')
+SELECT author_no, TRIM(last_name), NULLIF(TRIM(first_name), ''),
+       NULLIF(TRIM(patronymic), ''), NULLIF(birth_year, ''),
+       NULLIF(TRIM(country), '')
 FROM stg_authors ORDER BY author_no + 0;
 
 INSERT INTO publisher (name, city)
@@ -173,7 +187,8 @@ FROM stg_book_genres s JOIN genre g ON g.name = TRIM(s.genre);
 -- издание = номер записи + издательство + год + ISBN: два издания одного года с разными ISBN
 -- (например, в твёрдой и мягкой обложке) остаются разными; строки без ISBN образуют своё издание
 INSERT INTO edition (book_id, publisher_id, isbn, pub_year, pages)
-SELECT c.record_no, p.publisher_id, c.isbn, c.pub_year, MAX(NULLIF(c.pages, ''))
+SELECT c.record_no, p.publisher_id, c.isbn, c.pub_year,
+       MAX(NULLIF(c.pages, '') + 0)   -- + 0: страницы сравниваются как числа
 FROM stg_catalog c
 JOIN publisher p ON p.name = c.publisher AND p.city = c.city
 GROUP BY c.record_no, p.publisher_id, c.pub_year, c.isbn
@@ -195,7 +210,8 @@ ORDER BY TRIM(c.inventory_no);
 -- ---------- 5. Читатели и интересы ----------
 INSERT INTO reader (card_number, last_name, first_name, patronymic, birth_date, email, phone,
                     category_id, registered_on, closed_on)
-SELECT s.card_number, s.last_name, s.first_name, NULLIF(s.patronymic, ''),
+SELECT s.card_number, TRIM(s.last_name), TRIM(s.first_name),
+       NULLIF(TRIM(s.patronymic), ''),
        STR_TO_DATE(NULLIF(s.birth_date, ''), '%d.%m.%Y'), NULLIF(s.email, ''), NULLIF(s.phone, ''),
        rc.category_id, STR_TO_DATE(s.registered_on, '%d.%m.%Y'), STR_TO_DATE(NULLIF(s.closed_on, ''), '%d.%m.%Y')
 FROM stg_readers s
@@ -209,13 +225,20 @@ JOIN reader r ON r.card_number = s.card_number
 JOIN genre g  ON g.name = TRIM(s.genre);
 
 -- ---------- 6. Выдачи ----------
+-- строка, которую нельзя загрузить, попадает в журнал один раз (по первой
+-- найденной причине), поэтому сверка «в файле = отклонено + повторы +
+-- загружено» не может разойтись
 INSERT INTO etl_reject (source, row_no, reason)
-SELECT 'loans', s.row_no, 'экземпляр не найден в каталоге'
-FROM stg_loans s WHERE TRIM(s.inventory_no) NOT IN (SELECT inventory_no FROM copy);
-
-INSERT INTO etl_reject (source, row_no, reason)
-SELECT 'loans', row_no, 'дата возврата раньше даты выдачи'
-FROM stg_loans WHERE return_date <> '' AND return_date < issue_date;
+SELECT 'loans', s.row_no,
+       CASE WHEN TRIM(s.inventory_no) NOT IN (SELECT inventory_no FROM copy)
+              THEN 'экземпляр не найден в каталоге'
+            WHEN s.card_number NOT IN (SELECT card_number FROM reader)
+              THEN 'читатель не найден'
+            ELSE 'дата возврата раньше даты выдачи' END
+FROM stg_loans s
+WHERE TRIM(s.inventory_no) NOT IN (SELECT inventory_no FROM copy)
+   OR s.card_number NOT IN (SELECT card_number FROM reader)
+   OR (s.return_date <> '' AND s.return_date < s.issue_date);
 
 -- одинаковые строки (повторная выгрузка) склеиваются через DISTINCT
 INSERT INTO loan (copy_id, reader_id, issue_date, due_date, return_date, lost_on, renewal_count)
@@ -262,15 +285,23 @@ UNION ALL SELECT 'readers.csv',      (SELECT COUNT(*) FROM stg_readers),      0,
 UNION ALL SELECT 'interests.csv',    (SELECT COUNT(*) FROM stg_interests),    0, (SELECT COUNT(*) FROM reader_genre)
 UNION ALL SELECT 'reservations.csv', (SELECT COUNT(*) FROM stg_reservations), 0, (SELECT COUNT(*) FROM reservation);
 
--- число повторов в выгрузке выдач (лишние копии одинаковых строк)
+-- число повторов в выгрузке выдач (лишние копии одинаковых строк);
+-- номер экземпляра сравнивается после TRIM, как при загрузке
 SELECT SUM(n - 1) AS loan_duplicates
 FROM (SELECT COUNT(*) AS n FROM stg_loans
-      GROUP BY inventory_no, card_number, issue_date, due_date, return_date, lost_on, renewals
+      GROUP BY TRIM(inventory_no), card_number, issue_date, due_date,
+               return_date, lost_on, renewals
       HAVING COUNT(*) > 1) d;
 
 SELECT source, reason, COUNT(*) AS n FROM etl_reject GROUP BY source, reason;
 
 -- ---------- 9. Обезличивание закрытых билетов ----------
+-- активные брони закрытых билетов отменяются, как в процедуре close_reader:
+-- иначе они навсегда остались бы в очереди и не давали выдать книгу другим
+UPDATE reservation res JOIN reader r ON r.reader_id = res.reader_id
+SET res.status = 'cancelled',
+    res.closed_on = GREATEST(r.closed_on, res.created_on)
+WHERE r.closed_on IS NOT NULL AND res.status = 'active';
 DELETE FROM reader_genre WHERE reader_id IN (SELECT reader_id FROM reader WHERE closed_on IS NOT NULL);
 UPDATE reader
 SET card_number = CONCAT('X-', reader_id), last_name = 'Удалён', first_name = 'Удалён', patronymic = NULL,

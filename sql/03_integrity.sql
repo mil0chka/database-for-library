@@ -14,9 +14,10 @@ DROP PROCEDURE IF EXISTS close_reader;
 
 DELIMITER //
 
--- 1. Перед выдачей: экземпляр не на руках и в фонде, билет не закрыт, дата выдачи не раньше
---    поступления экземпляра и записи читателя. Свободные экземпляры книги в первую
---    очередь отдаются читателям из очереди: если свободных экземпляров не больше, чем
+-- 1. Перед выдачей: экземпляр существует, не на руках и в фонде, билет
+--    не закрыт, дата выдачи не раньше поступления экземпляра и записи
+--    читателя. Свободные экземпляры книги в первую очередь отдаются
+--    читателям из очереди: если свободных экземпляров не больше, чем
 --    читателей впереди, выдача остальным запрещена
 CREATE TRIGGER trg_loan_bi BEFORE INSERT ON loan FOR EACH ROW
 BEGIN
@@ -26,6 +27,10 @@ BEGIN
   DECLARE v_my_date DATE;
   DECLARE v_my_id INT;
 
+  -- иначе для несуществующего экземпляра сработала бы проверка очереди
+  IF NOT EXISTS (SELECT 1 FROM copy WHERE copy_id = NEW.copy_id) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Экземпляр не найден';
+  END IF;
   IF EXISTS (SELECT 1 FROM loan WHERE copy_id = NEW.copy_id AND return_date IS NULL AND lost_on IS NULL) THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Экземпляр уже выдан';   -- индекс uq_loan_open_copy страхует
   END IF;
@@ -53,10 +58,12 @@ BEGIN
   WHERE e.book_id = v_book AND c.status = 'available'
     AND c.copy_id NOT IN (SELECT copy_id FROM loan WHERE return_date IS NULL AND lost_on IS NULL);
 
-  -- бронь самого читателя, если он стоит в очереди
-  SELECT created_on, reservation_id INTO v_my_date, v_my_id
-  FROM reservation
-  WHERE book_id = v_book AND reader_id = NEW.reader_id AND status = 'active';
+  -- бронь самого читателя, если он стоит в очереди (NULL, если брони нет)
+  SET v_my_id = (SELECT reservation_id FROM reservation
+                 WHERE book_id = v_book AND reader_id = NEW.reader_id
+                   AND status = 'active');
+  SET v_my_date = (SELECT created_on FROM reservation
+                   WHERE reservation_id = v_my_id);
 
   -- сколько читателей впереди: вся очередь, если своей брони нет, иначе те, кто встал раньше
   SELECT COUNT(*) INTO v_ahead
@@ -72,18 +79,25 @@ END//
 -- 2. После выдачи бронь этого читателя на эту книгу считается выполненной
 CREATE TRIGGER trg_loan_ai AFTER INSERT ON loan FOR EACH ROW
 BEGIN
+  -- при выдаче задним числом бронь закрывается не раньше своего создания
   UPDATE reservation
-  SET status = 'fulfilled', closed_on = NEW.issue_date
+  SET status = 'fulfilled', closed_on = GREATEST(NEW.issue_date, created_on)
   WHERE reader_id = NEW.reader_id AND status = 'active'
     AND book_id = (SELECT e.book_id FROM copy c JOIN edition e ON e.edition_id = c.edition_id
                    WHERE c.copy_id = NEW.copy_id);
 END//
 
--- 3. В оформленной выдаче нельзя подменить экземпляр, читателя и дату выдачи
+-- 3. В оформленной выдаче нельзя подменить экземпляр, читателя и дату выдачи,
+--    а закрытую выдачу (возврат или утрату) – снова открыть: экземпляр
+--    опять числился бы на руках, а после утраты он уже списан (trg_loan_au)
 CREATE TRIGGER trg_loan_bu BEFORE UPDATE ON loan FOR EACH ROW
 BEGIN
   IF NEW.copy_id <> OLD.copy_id OR NEW.reader_id <> OLD.reader_id OR NEW.issue_date <> OLD.issue_date THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Нельзя менять экземпляр, читателя и дату выдачи';
+  END IF;
+  IF (OLD.return_date IS NOT NULL AND NEW.return_date IS NULL)
+     OR (OLD.lost_on IS NOT NULL AND NEW.lost_on IS NULL) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Закрытую выдачу нельзя открыть';
   END IF;
 END//
 
@@ -98,10 +112,15 @@ BEGIN
   END IF;
 END//
 
--- 4. Бронь нужна, только если свободных экземпляров не больше, чем читателей в очереди
---    (иначе книгу можно сразу выдать)
+-- 4. Бронь возможна только по открытому билету и только если свободных
+--    экземпляров не больше, чем читателей в очереди (иначе книгу можно
+--    сразу выдать)
 CREATE TRIGGER trg_res_bi BEFORE INSERT ON reservation FOR EACH ROW
 BEGIN
+  IF (SELECT closed_on FROM reader
+      WHERE reader_id = NEW.reader_id) IS NOT NULL THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Читательский билет закрыт';
+  END IF;
   IF (SELECT COUNT(*)
       FROM copy c JOIN edition e ON e.edition_id = c.edition_id
       WHERE e.book_id = NEW.book_id AND c.status = 'available'
@@ -152,12 +171,18 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM reader WHERE reader_id = p_reader_id AND closed_on IS NULL) THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Читатель не найден или билет уже закрыт';
   END IF;
+  IF p_date IS NULL OR p_date > CURDATE()
+     OR p_date < (SELECT registered_on FROM reader WHERE reader_id = p_reader_id) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Неверная дата закрытия билета';
+  END IF;
   IF EXISTS (SELECT 1 FROM loan WHERE reader_id = p_reader_id AND return_date IS NULL AND lost_on IS NULL) THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'У читателя есть книги на руках';
   END IF;
 
   START TRANSACTION;
-  UPDATE reservation SET status = 'cancelled', closed_on = p_date
+  -- при закрытии задним числом бронь закрывается не раньше своего создания
+  UPDATE reservation
+  SET status = 'cancelled', closed_on = GREATEST(p_date, created_on)
   WHERE reader_id = p_reader_id AND status = 'active';
   DELETE FROM reader_genre WHERE reader_id = p_reader_id;
   UPDATE reader

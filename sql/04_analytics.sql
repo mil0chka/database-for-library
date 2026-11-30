@@ -5,6 +5,8 @@
 -- Все показатели считаются по тому, что было известно на конец периода:
 -- возвраты, оценки, анкеты и выдачи позже end_date в расчёт не попадают,
 -- поэтому отчёт можно получить и на прошлую дату, изменив одну строку report_period.
+-- Исключение – анкеты читателей, закрывших билет позже: они удалены
+-- при обезличивании и в Q8 на прошлую дату уже не попадут.
 -- =====================================================================
 USE library;
 
@@ -22,7 +24,8 @@ INSERT INTO report_period (id, start_date, end_date) VALUES (1, '2025-11-01', '2
 -- ---------------------------------------------------------------------
 -- Q1. Популярность книг: выдачи, читатели, средний фонд, обращаемость (формула 1),
 --     очередь, оценка и рекомендуемая докупка (формула 2).
---     В представлении все книги, бывшие в фонде в периоде; обращаемость и места
+--     В представлении все книги, бывшие в фонде в периоде, и книги с очередью (даже если
+--     их экземпляры списаны раньше); обращаемость и места
 --     считаются только для книг со средним фондом не меньше 0,25 (in_rating = 1),
 --     а докупка по очереди – для всех, в том числе для только что поступивших.
 -- ---------------------------------------------------------------------
@@ -32,13 +35,14 @@ WITH per AS (
   FROM report_period
 ),
 fund AS (                       -- среднее по дням число экземпляров книги в фонде (N_b)
-  SELECT e.book_id,
-         SUM(GREATEST(0, DATEDIFF(LEAST(COALESCE(c.withdrawn_date, per.d2 + INTERVAL 1 DAY), per.d2 + INTERVAL 1 DAY),
-                                  GREATEST(c.acquired_date, per.d1)))) / MAX(per.n_days) AS avg_copies
-  FROM copy c
-  JOIN edition e ON e.edition_id = c.edition_id
+  SELECT b.book_id,
+         COALESCE(SUM(GREATEST(0, DATEDIFF(LEAST(COALESCE(c.withdrawn_date, per.d2 + INTERVAL 1 DAY), per.d2 + INTERVAL 1 DAY),
+                                           GREATEST(c.acquired_date, per.d1)))), 0) / MAX(per.n_days) AS avg_copies
+  FROM book b
   CROSS JOIN per
-  GROUP BY e.book_id
+  LEFT JOIN edition e ON e.book_id = b.book_id
+  LEFT JOIN copy c    ON c.edition_id = e.edition_id
+  GROUP BY b.book_id
 ),
 lo AS (                         -- выдачи за период (L_b) и уникальные читатели
   SELECT e.book_id, COUNT(*) AS loans, COUNT(DISTINCT l.reader_id) AS readers
@@ -49,11 +53,12 @@ lo AS (                         -- выдачи за период (L_b) и ун�
   WHERE l.issue_date BETWEEN per.d1 AND per.d2
   GROUP BY e.book_id
 ),
-dur AS (                        -- средний срок нахождения книги у читателя
-  SELECT AVG(DATEDIFF(l.return_date, l.issue_date)) AS avg_days
+dur AS (                        -- средний срок нахождения книги у читателя по возвратам,
+                                --  известным на конец периода; если их ещё нет – срок по договору
+  SELECT COALESCE(AVG(IF(l.return_date <= per.d2, DATEDIFF(l.return_date, l.issue_date), NULL)),
+                  AVG(DATEDIFF(l.due_date, l.issue_date))) AS avg_days
   FROM loan l CROSS JOIN per
-  WHERE l.return_date IS NOT NULL AND l.return_date <= per.d2      -- возврат известен на конец периода
-    AND l.issue_date BETWEEN per.d1 AND per.d2
+  WHERE l.issue_date BETWEEN per.d1 AND per.d2
 ),
 q AS (                         -- очередь на конец периода
   SELECT r.book_id, COUNT(*) AS queue
@@ -92,7 +97,9 @@ SELECT b.book_id, b.title, au.authors, g.name AS genre,
        IF(f.avg_copies >= 0.25,
           RANK() OVER (PARTITION BY f.avg_copies >= 0.25 ORDER BY COALESCE(lo.loans, 0) DESC), NULL) AS rank_loans,
        IF(f.avg_copies >= 0.25,
-          RANK() OVER (PARTITION BY f.avg_copies >= 0.25 ORDER BY COALESCE(lo.loans, 0) / f.avg_copies DESC), NULL) AS rank_turnover,
+          RANK() OVER (PARTITION BY f.avg_copies >= 0.25
+             ORDER BY COALESCE(lo.loans, 0) / NULLIF(f.avg_copies, 0) DESC),
+          NULL)                                        AS rank_turnover,
        GREATEST(0, CEIL(COALESCE(q.queue, 0) * ROUND(dur.avg_days, 1) / per.max_wait_days)
                    - COALESCE(now_c.copies_now, 0))            AS extra_copies
 FROM book b
@@ -106,7 +113,8 @@ LEFT JOIN rv       ON rv.book_id = b.book_id
 LEFT JOIN now_c    ON now_c.book_id = b.book_id
 CROSS JOIN dur
 CROSS JOIN per
-WHERE f.avg_copies > 0;         -- книга была в фонде хотя бы день периода
+WHERE f.avg_copies > 0          -- книга была в фонде хотя бы день периода
+   OR q.queue > 0;              -- или на неё стоит очередь
 
 -- Места 1-10 по выдачам (с равными местами книг может быть больше десяти; на тестовых данных 13)
 SELECT title, authors, loans, readers, avg_copies, turnover, queue, rank_loans, rank_turnover
@@ -175,8 +183,9 @@ SELECT g.name AS genre,
        ROUND(gf.avg_copies, 1)                                              AS avg_copies,
        ROUND(100 * gf.avg_copies / SUM(gf.avg_copies) OVER (), 1)           AS fund_share,
        ROUND((COALESCE(gl.loans, 0) / SUM(COALESCE(gl.loans, 0)) OVER ())
-             / (gf.avg_copies / SUM(gf.avg_copies) OVER ()), 2)             AS k_use,
-       ROUND(COALESCE(gl.loans, 0) / gf.avg_copies, 1)                      AS turnover
+             / (NULLIF(gf.avg_copies, 0) / SUM(gf.avg_copies) OVER ()), 2)
+                                                                    AS k_use,
+       ROUND(COALESCE(gl.loans, 0) / NULLIF(gf.avg_copies, 0), 1)   AS turnover
 FROM genre g
 JOIN gf      ON gf.genre_id = g.genre_id
 LEFT JOIN gl ON gl.genre_id = g.genre_id;
@@ -186,17 +195,29 @@ SELECT * FROM v_genre_stats ORDER BY k_use DESC;
 -- ---------------------------------------------------------------------
 -- Q4. Динамика выдач по месяцам и сравнение с тем же месяцем прошлого года
 -- ---------------------------------------------------------------------
-WITH m AS (
-  SELECT DATE_FORMAT(l.issue_date, '%Y-%m') AS ym, COUNT(*) AS loans
+--     Календарь месяцев строится рекурсивным CTE: месяц без выдач попадает в ряд с нулём,
+--     иначе LAG(..., 12) отсчитал бы 12 строк и взял не тот месяц прошлого года
+WITH RECURSIVE cal AS (
+  SELECT CAST(DATE_FORMAT(MIN(l.issue_date), '%Y-%m-01') AS DATE) AS m_start, MAX(p.end_date) AS d2
   FROM loan l JOIN report_period p ON l.issue_date <= p.end_date
-  GROUP BY ym
+  UNION ALL
+  SELECT m_start + INTERVAL 1 MONTH, d2 FROM cal WHERE m_start + INTERVAL 1 MONTH <= d2
+),
+m AS (
+  SELECT CAST(DATE_FORMAT(l.issue_date, '%Y-%m-01') AS DATE) AS m_start, COUNT(*) AS loans
+  FROM loan l JOIN report_period p ON l.issue_date <= p.end_date
+  GROUP BY m_start
+),
+s AS (
+  SELECT cal.m_start, COALESCE(m.loans, 0) AS loans
+  FROM cal LEFT JOIN m ON m.m_start = cal.m_start
 )
-SELECT ym, loans,
-       LAG(loans, 12) OVER w                                                   AS loans_year_ago,
-       ROUND(100 * (loans - LAG(loans, 12) OVER w) / LAG(loans, 12) OVER w, 1) AS yoy_pct
-FROM m
-WINDOW w AS (ORDER BY ym)
-ORDER BY ym;
+SELECT DATE_FORMAT(m_start, '%Y-%m') AS ym, loans,
+       LAG(loans, 12) OVER w                                                           AS loans_year_ago,
+       ROUND(100 * (loans - LAG(loans, 12) OVER w) / NULLIF(LAG(loans, 12) OVER w, 0), 1) AS yoy_pct
+FROM s
+WINDOW w AS (ORDER BY m_start)
+ORDER BY m_start;
 
 -- Помесячные выдачи в разрезе жанра и категории читателя (источник для графика дашборда)
 CREATE OR REPLACE VIEW v_loan_monthly AS
@@ -235,18 +256,25 @@ ORDER BY avg_score DESC, n_scores DESC
 LIMIT 10;
 
 -- ---------------------------------------------------------------------
--- Q6. Нехватка экземпляров: обращаемость не ниже половины предельной или очередь от двух броней
---     Предельная обращаемость = длина периода / средний срок выдачи.
+-- Q6. Нехватка экземпляров: обращаемость не ниже половины ориентировочной,
+--     очередь от двух броней или ненулевая докупка по формуле 2
+--     (например, экземпляров не осталось, а бронь одна)
+--     Ориентировочная обращаемость экземпляра = длина периода / средний срок
+--     выдачи; у отдельной книги она бывает выше (меньше 1 экз. в среднем,
+--     выдачи короче средних).
 --     К закупке: by_queue – по формуле 2 для книг с очередью (столбец extra_copies),
---     by_turnover – 1 экз., если обращаемость выше 3/4 предельной, а формула 2 докупки не дала.
---     est_cost – ориентировочная стоимость по средней цене экземпляра в фонде.
+--     by_turnover – 1 экз., если обращаемость выше 3/4 ориентировочной,
+--     а формула 2 докупки не дала.
+--     est_cost – ориентировочная стоимость по средней цене всех поступивших
+--     экземпляров (включая списанные).
 --     На тестовых данных: by_queue = 13, by_turnover = 4, всего 17 экз.; средняя цена 731 руб., около 12,4 тыс. руб.
 -- ---------------------------------------------------------------------
-WITH lim AS (
-  SELECT (DATEDIFF(p.end_date, p.start_date) + 1) / AVG(DATEDIFF(l.return_date, l.issue_date)) AS max_turnover
-  FROM loan l CROSS JOIN report_period p
-  WHERE l.return_date IS NOT NULL AND l.return_date <= p.end_date
-    AND l.issue_date BETWEEN p.start_date AND p.end_date
+WITH lim AS (                   -- одна строка всегда, даже если в периоде ещё не было возвратов
+  SELECT (DATEDIFF(p.end_date, p.start_date) + 1)
+         / COALESCE(AVG(IF(l.return_date <= p.end_date, DATEDIFF(l.return_date, l.issue_date), NULL)),
+                    AVG(DATEDIFF(l.due_date, l.issue_date))) AS max_turnover
+  FROM report_period p
+  LEFT JOIN loan l ON l.issue_date BETWEEN p.start_date AND p.end_date
   GROUP BY p.start_date, p.end_date
 ),
 pr AS (SELECT AVG(c.price) AS avg_price
@@ -260,6 +288,7 @@ d AS (
   FROM v_book_stats v CROSS JOIN lim
   WHERE v.turnover >= lim.max_turnover / 2      -- только книги рейтинга (у остальных turnover = NULL)
      OR v.queue >= 2                           -- очередь проверяется по всему каталогу
+     OR v.extra_copies > 0                     -- формула 2 даёт докупку
 )
 SELECT d.*, d.by_queue + d.by_turnover AS to_buy,
        ROUND((d.by_queue + d.by_turnover) * pr.avg_price) AS est_cost
@@ -317,3 +346,40 @@ JOIN report_period p ON rg.noted_on <= p.end_date     -- анкета запол
 GROUP BY g.genre_id, g.name;
 
 SELECT * FROM v_interest_conversion ORDER BY conversion_pct;
+
+-- ---------------------------------------------------------------------
+-- K1. Контрольные числа к таблице 10 и параграфу 3.4
+-- ---------------------------------------------------------------------
+-- экземпляры, стоявшие в фонде весь период (знаменатель доли невостребованных)
+SELECT COUNT(*) AS copies_whole_period
+FROM copy c CROSS JOIN report_period p
+WHERE c.acquired_date <= p.start_date
+  AND (c.withdrawn_date IS NULL OR c.withdrawn_date > p.end_date);
+
+-- книги рейтинга с очередью и без неё: число книг, медиана числа экземпляров
+-- в фонде на конец периода и доля книг, у которых не больше двух экземпляров
+WITH b AS (
+  SELECT queue > 0 AS has_queue, copies_now,
+         ROW_NUMBER() OVER (PARTITION BY queue > 0 ORDER BY copies_now) AS rn,
+         COUNT(*)     OVER (PARTITION BY queue > 0)                   AS n
+  FROM v_book_stats
+  WHERE in_rating = 1
+)
+SELECT has_queue, MAX(n) AS books,
+       AVG(IF(rn IN (FLOOR((n+1)/2), CEIL((n+1)/2)), copies_now, NULL))
+                                         AS median_copies,
+       ROUND(100 * AVG(copies_now <= 2))   AS pct_max_2
+FROM b
+GROUP BY has_queue;
+
+-- то же по всем книгам рейтинга
+SELECT COUNT(*) AS books, ROUND(100 * AVG(copies_now <= 2)) AS pct_max_2
+FROM v_book_stats WHERE in_rating = 1;
+
+-- активные читатели периода и те из них, кто заполнил анкету (база Q8)
+SELECT COUNT(DISTINCT l.reader_id)  AS active_readers,
+       COUNT(DISTINCT rg.reader_id) AS active_with_interests
+FROM loan l
+JOIN report_period p ON l.issue_date BETWEEN p.start_date AND p.end_date
+LEFT JOIN reader_genre rg
+  ON rg.reader_id = l.reader_id AND rg.noted_on <= p.end_date;
