@@ -1,13 +1,9 @@
--- =====================================================================
--- 01_schema.sql  Создание структуры базы данных библиотеки (MySQL 8.4 LTS; работает на 8.0.18 и новее)
--- =====================================================================
 DROP DATABASE IF EXISTS library;
 CREATE DATABASE library
   CHARACTER SET utf8mb4
-  COLLATE utf8mb4_0900_ai_ci;   -- сравнение строк без учёта регистра
+  COLLATE utf8mb4_0900_ai_ci;
 USE library;
 
--- ---------- Справочники ----------
 CREATE TABLE reader_category (
   category_id INT AUTO_INCREMENT PRIMARY KEY,
   name        VARCHAR(60) NOT NULL,
@@ -38,7 +34,6 @@ CREATE TABLE publisher (
   CONSTRAINT uq_publisher UNIQUE (name, city)
 );
 
--- ---------- Книга, издание, экземпляр ----------
 CREATE TABLE book (
   book_id        INT AUTO_INCREMENT PRIMARY KEY,
   title          VARCHAR(255) NOT NULL,
@@ -61,7 +56,6 @@ CREATE TABLE book_genre (
   book_id         INT        NOT NULL,
   genre_id        INT        NOT NULL,
   is_primary      TINYINT(1) NOT NULL DEFAULT 0,
-  -- равен book_id только у основного жанра; уникальный индекс не даёт отметить два основных
   primary_book_id INT GENERATED ALWAYS AS (IF(is_primary = 1, book_id, NULL)) STORED,
   PRIMARY KEY (book_id, genre_id),
   CONSTRAINT uq_book_primary_genre UNIQUE (primary_book_id),
@@ -74,7 +68,7 @@ CREATE TABLE edition (
   edition_id   INT AUTO_INCREMENT PRIMARY KEY,
   book_id      INT         NOT NULL,
   publisher_id INT         NOT NULL,
-  isbn         CHAR(13)    NULL,          -- ISBN-13 без разделителей; у старых изданий отсутствует
+  isbn         CHAR(13)    NULL,
   pub_year     SMALLINT    NOT NULL,
   pages        SMALLINT    NULL,
   CONSTRAINT uq_edition_isbn UNIQUE (isbn),
@@ -101,7 +95,6 @@ CREATE TABLE copy (
   CONSTRAINT chk_copy_reason CHECK ((withdrawn_date IS NULL) = (withdraw_reason IS NULL))
 );
 
--- ---------- Читатели ----------
 CREATE TABLE reader (
   reader_id     INT AUTO_INCREMENT PRIMARY KEY,
   card_number   VARCHAR(20)  NOT NULL,
@@ -129,7 +122,6 @@ CREATE TABLE reader_genre (
   CONSTRAINT fk_rg_genre  FOREIGN KEY (genre_id)  REFERENCES genre (genre_id)   ON DELETE RESTRICT
 );
 
--- ---------- Выдачи, брони, оценки ----------
 CREATE TABLE loan (
   loan_id       INT AUTO_INCREMENT PRIMARY KEY,
   copy_id       INT     NOT NULL,
@@ -139,7 +131,6 @@ CREATE TABLE loan (
   return_date   DATE    NULL,
   lost_on       DATE    NULL,
   renewal_count TINYINT NOT NULL DEFAULT 0,
-  -- равен copy_id, пока книга на руках; после возврата или утраты NULL
   open_copy_id  INT GENERATED ALWAYS AS (IF(return_date IS NULL AND lost_on IS NULL, copy_id, NULL)) STORED,
   CONSTRAINT uq_loan_open_copy UNIQUE (open_copy_id),
   CONSTRAINT fk_loan_copy   FOREIGN KEY (copy_id)   REFERENCES copy (copy_id)     ON DELETE RESTRICT,
@@ -158,7 +149,6 @@ CREATE TABLE reservation (
   created_on       DATE NOT NULL,
   status           ENUM('active', 'fulfilled', 'cancelled', 'expired') NOT NULL DEFAULT 'active',
   closed_on        DATE NULL,
-  -- равен reader_id только у активной брони: одна активная бронь читателя на книгу
   active_reader_id INT GENERATED ALWAYS AS (IF(status = 'active', reader_id, NULL)) STORED,
   CONSTRAINT uq_res_active UNIQUE (active_reader_id, book_id),
   CONSTRAINT fk_res_reader FOREIGN KEY (reader_id) REFERENCES reader (reader_id) ON DELETE RESTRICT,
@@ -179,7 +169,6 @@ CREATE TABLE review (
   CONSTRAINT chk_review_score CHECK (score BETWEEN 1 AND 5)
 );
 
--- ---------- Значения справочников ----------
 INSERT INTO reader_category (name) VALUES ('Учащийся'), ('Студент'), ('Работающий'), ('Пенсионер');
 INSERT INTO genre (name) VALUES
   ('Русская классика'), ('Зарубежная классика'), ('Современная проза'), ('Детектив'),
